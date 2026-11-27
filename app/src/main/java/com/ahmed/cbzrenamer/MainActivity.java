@@ -3,6 +3,8 @@ package com.ahmed.cbzrenamer;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.UriPermission;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
@@ -34,10 +36,20 @@ public class MainActivity extends Activity {
     private static final int REQ_FOLDER = 2;
     private static final int MAX_ITEMS = 5000;
     private static final int MAX_DEPTH = 6;
+    private static final String PREFS = "cbz_prefs";
+    private static final String KEY_LAST = "last_tree";
 
-    // "Name_90d3eb.cbz" -> "Name.cbz" (6 hex chars added by Mihon)
-    private static final Pattern SUFFIX =
-            Pattern.compile("^(.+)_[0-9a-fA-F]{6}(\\.cbz)$", Pattern.CASE_INSENSITIVE);
+    // Rename rules (tap "Rule" button to cycle)
+    // 0 Smart : last "_" + 3-12 letters/digits that include a digit  -> "Name_90d3eb.cbz" = "Name.cbz"
+    // 1 Last _: everything from the LAST "_" to the extension
+    // 2 First _: everything from the FIRST "_" to the extension (old Kotlin app rule)
+    private static final String[] RULE_NAMES = {"Smart", "Last _", "First _"};
+    private static final Pattern SMART =
+            Pattern.compile("^(.+)_([A-Za-z0-9]{3,12})(\\.cbz)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern LAST =
+            Pattern.compile("^(.+)_[^_]*(\\.cbz)$", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FIRST =
+            Pattern.compile("^([^_]+)_.*(\\.cbz)$", Pattern.CASE_INSENSITIVE);
 
     static class Item {
         Uri uri;
@@ -51,6 +63,8 @@ public class MainActivity extends Activity {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ArrayList<Item> items = new ArrayList<>();
     private final ArrayList<String> labels = new ArrayList<>();
+    // Last rename batch, kept so it can be undone (uri = renamed file, newName = original name)
+    private final ArrayList<Item> lastDone = new ArrayList<>();
     private ArrayAdapter<String> adapter;
 
     private TextView tvStatus;
@@ -58,6 +72,10 @@ public class MainActivity extends Activity {
     private ProgressBar pb;
     private Button btnFiles;
     private Button btnFolder;
+    private Button btnLast;
+    private Button btnUndo;
+    private Button btnRule;
+    private volatile int rule = 0;
     private Button btnAll;
     private Button btnRename;
     private boolean busy = false;
@@ -72,6 +90,9 @@ public class MainActivity extends Activity {
         pb = findViewById(R.id.pbProgress);
         btnFiles = findViewById(R.id.btnFiles);
         btnFolder = findViewById(R.id.btnFolder);
+        btnLast = findViewById(R.id.btnLast);
+        btnUndo = findViewById(R.id.btnUndo);
+        btnRule = findViewById(R.id.btnRule);
         btnAll = findViewById(R.id.btnAll);
         btnRename = findViewById(R.id.btnRename);
 
@@ -82,8 +103,13 @@ public class MainActivity extends Activity {
 
         btnFiles.setOnClickListener(v -> pickFiles());
         btnFolder.setOnClickListener(v -> pickFolder());
+        btnLast.setOnClickListener(v -> loadLastFolder());
+        btnUndo.setOnClickListener(v -> undoLast());
+        btnRule.setOnClickListener(v -> cycleRule());
         btnAll.setOnClickListener(v -> toggleAll());
         btnRename.setOnClickListener(v -> renameSelected());
+        btnRule.setText("Rule: " + RULE_NAMES[rule]);
+        updateButtons();
     }
 
     @Override
@@ -113,7 +139,8 @@ public class MainActivity extends Activity {
         if (busy) return;
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
-                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
         try {
             startActivityForResult(i, REQ_FOLDER);
         } catch (Exception e) {
@@ -128,8 +155,49 @@ public class MainActivity extends Activity {
         if (req == REQ_FILES) {
             loadFiles(data);
         } else if (req == REQ_FOLDER) {
-            loadFolder(data);
+            Uri tree = data.getData();
+            if (tree == null) {
+                toast("No folder picked");
+                return;
+            }
+            rememberFolder(tree);
+            scanFolderAsync(tree);
         }
+    }
+
+    private void rememberFolder(Uri tree) {
+        try {
+            getContentResolver().takePersistableUriPermission(tree,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                            | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_LAST, tree.toString()).apply();
+        } catch (Exception e) {
+            // not persistable: "Last folder" just won't be available
+        }
+        updateButtons();
+    }
+
+    private void loadLastFolder() {
+        if (busy) return;
+        String s = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_LAST, null);
+        if (s == null) {
+            toast("No saved folder yet");
+            return;
+        }
+        Uri tree = Uri.parse(s);
+        boolean granted = false;
+        for (UriPermission p : getContentResolver().getPersistedUriPermissions()) {
+            if (p.getUri().equals(tree) && p.isWritePermission()) {
+                granted = true;
+                break;
+            }
+        }
+        if (!granted) {
+            toast("Access expired. Pick the folder again.");
+            return;
+        }
+        scanFolderAsync(tree);
     }
 
     // ---------- loading ----------
@@ -185,12 +253,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void loadFolder(Intent data) {
-        final Uri tree = data.getData();
-        if (tree == null) {
-            toast("No folder picked");
-            return;
-        }
+    private void scanFolderAsync(final Uri tree) {
         setBusy(true);
         tvStatus.setText("Scanning folder...");
         exec.execute(() -> {
@@ -291,7 +354,7 @@ public class MainActivity extends Activity {
 
         exec.execute(() -> {
             final ArrayList<Item> failed = new ArrayList<>();
-            int ok = 0;
+            final ArrayList<Item> done = new ArrayList<>();
             int odd = 0;
             for (int i = 0; i < todo.size(); i++) {
                 Item it = todo.get(i);
@@ -300,9 +363,13 @@ public class MainActivity extends Activity {
                     Uri res = DocumentsContract.renameDocument(
                             getContentResolver(), it.uri, it.newName);
                     if (res == null) throw new Exception("rename failed (null result)");
-                    ok++;
                     String got = queryName(res);
                     if (got != null && !got.equals(it.newName)) odd++;
+                    Item d = new Item();
+                    d.uri = res;
+                    d.name = (got != null) ? got : it.newName;
+                    d.newName = it.name;
+                    done.add(d);
                 } catch (Throwable t) {
                     it.err = msgOf(t);
                     failed.add(it);
@@ -313,7 +380,6 @@ public class MainActivity extends Activity {
                     tvStatus.setText("Renaming " + n + "/" + todo.size());
                 });
             }
-            final int fOk = ok;
             final int fOdd = odd;
             ui.post(() -> {
                 HashSet<Item> todoSet = new HashSet<>(todo);
@@ -324,10 +390,61 @@ public class MainActivity extends Activity {
                 items.clear();
                 items.addAll(keep);
                 refreshList(false);
-                String s = "Done: " + fOk + " renamed, " + failed.size() + " failed.";
+                if (!done.isEmpty()) {
+                    lastDone.clear();
+                    lastDone.addAll(done);
+                }
+                String s = "Done: " + done.size() + " renamed, " + failed.size() + " failed.";
                 if (fOdd > 0) {
                     s += " " + fOdd + " saved under another name (name existed).";
                 }
+                if (!done.isEmpty()) s += " Undo is available.";
+                tvStatus.setText(s);
+                setBusy(false);
+            });
+        });
+    }
+
+    private void undoLast() {
+        if (busy || lastDone.isEmpty()) return;
+        final ArrayList<Item> todo = new ArrayList<>(lastDone);
+        setBusy(true);
+        pb.setIndeterminate(false);
+        pb.setMax(todo.size());
+        pb.setProgress(0);
+        tvStatus.setText("Undoing 0/" + todo.size());
+
+        exec.execute(() -> {
+            final ArrayList<Item> failed = new ArrayList<>();
+            int ok = 0;
+            for (int i = 0; i < todo.size(); i++) {
+                Item it = todo.get(i);
+                try {
+                    Uri res = DocumentsContract.renameDocument(
+                            getContentResolver(), it.uri, it.newName);
+                    if (res == null) throw new Exception("undo failed (null result)");
+                    ok++;
+                } catch (Throwable t) {
+                    it.err = msgOf(t);
+                    failed.add(it);
+                }
+                final int n = i + 1;
+                ui.post(() -> {
+                    pb.setProgress(n);
+                    tvStatus.setText("Undoing " + n + "/" + todo.size());
+                });
+            }
+            final int fOk = ok;
+            ui.post(() -> {
+                lastDone.clear();
+                lastDone.addAll(failed);
+                items.clear();
+                refreshList(false);
+                String s = "Undone: " + fOk + " restored, " + failed.size() + " failed.";
+                if (!failed.isEmpty()) {
+                    s += " " + failed.get(0).name + ": " + failed.get(0).err;
+                }
+                s += " Pick again to rescan.";
                 tvStatus.setText(s);
                 setBusy(false);
             });
@@ -365,10 +482,6 @@ public class MainActivity extends Activity {
 
     private void setBusy(boolean b) {
         busy = b;
-        btnFiles.setEnabled(!b);
-        btnFolder.setEnabled(!b);
-        btnAll.setEnabled(!b);
-        btnRename.setEnabled(!b);
         lv.setEnabled(!b);
         pb.setVisibility(b ? View.VISIBLE : View.GONE);
         if (b) {
@@ -377,6 +490,18 @@ public class MainActivity extends Activity {
         } else {
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         }
+        updateButtons();
+    }
+
+    private void updateButtons() {
+        boolean hasLast = getSharedPreferences(PREFS, MODE_PRIVATE).contains(KEY_LAST);
+        btnFiles.setEnabled(!busy);
+        btnFolder.setEnabled(!busy);
+        btnAll.setEnabled(!busy);
+        btnRename.setEnabled(!busy);
+        btnRule.setEnabled(!busy);
+        btnLast.setEnabled(!busy && hasLast);
+        btnUndo.setEnabled(!busy && !lastDone.isEmpty());
     }
 
     private void toast(String s) {
@@ -393,9 +518,49 @@ public class MainActivity extends Activity {
 
     // ---------- utils ----------
 
-    private static String cleanName(String n) {
-        Matcher m = SUFFIX.matcher(n);
-        return m.matches() ? m.group(1) + m.group(2) : null;
+    private String cleanName(String n) {
+        String base = null;
+        String ext = null;
+        int r = rule;
+        if (r == 0) {
+            Matcher m = SMART.matcher(n);
+            if (m.matches() && hasDigit(m.group(2))) {
+                base = m.group(1);
+                ext = m.group(3);
+            }
+        } else if (r == 1) {
+            Matcher m = LAST.matcher(n);
+            if (m.matches()) {
+                base = m.group(1);
+                ext = m.group(2);
+            }
+        } else {
+            Matcher m = FIRST.matcher(n);
+            if (m.matches()) {
+                base = m.group(1);
+                ext = m.group(2);
+            }
+        }
+        if (base == null) return null;
+        base = base.trim();
+        if (base.isEmpty()) return null;
+        return base + ext;
+    }
+
+    private static boolean hasDigit(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            if (Character.isDigit(s.charAt(i))) return true;
+        }
+        return false;
+    }
+
+    private void cycleRule() {
+        if (busy) return;
+        rule = (rule + 1) % RULE_NAMES.length;
+        btnRule.setText("Rule: " + RULE_NAMES[rule]);
+        items.clear();
+        refreshList(false);
+        tvStatus.setText("Rule: " + RULE_NAMES[rule] + ". Pick again to rescan.");
     }
 
     private static String msgOf(Throwable t) {
